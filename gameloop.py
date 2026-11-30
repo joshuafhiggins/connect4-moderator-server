@@ -19,6 +19,8 @@ async def gameloop(socket, player):
 
     match message[0]:
       case "CONNECT":
+        # A fresh connect never resumes a game, so drop any board left from a lost connection
+        player.reset()
         await socket.send("READY")
       case "RECONNECT":
         await socket.send("READY")
