@@ -549,8 +549,8 @@ impl Server {
     let server = self.clone();
     game.wait_thread = Some(tokio::spawn(async move {
       tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
-      server.broadcast(&format!("GAME:{}:MOVE:{}:{}", match_id, username, column)).await;
       if let Some(col) = demo_move {
+        server.broadcast(&format!("GAME:{}:MOVE:{}:{}", match_id, username, column)).await;
         tokio::time::sleep(tokio::time::Duration::from_millis(wait)).await;
         let _ = send(&tx, &format!("OPPONENT:{}", col));
         server
@@ -576,11 +576,22 @@ impl Server {
             )
             .await;
         }
-      } else if let Some(opponent) = server.clients.read().await.get(&opponent_name).cloned() {
-        let _ = send(
-          &opponent.read().await.connection,
-          &format!("OPPONENT:{}", column),
-        );
+      } else {
+        // Claim the delivery. If the handle is gone, a disconnect cleanup already
+        // broadcast this move (or the match ended), so there is nothing to send.
+        let Some(game) = server.matches.read().await.get(&match_id).cloned() else {
+          return;
+        };
+        if game.write().await.wait_thread.take().is_none() {
+          return;
+        }
+        server.broadcast(&format!("GAME:{}:MOVE:{}:{}", match_id, username, column)).await;
+        if let Some(opponent) = server.clients.read().await.get(&opponent_name).cloned() {
+          let _ = send(
+            &opponent.read().await.connection,
+            &format!("OPPONENT:{}", column),
+          );
+        }
       }
     }));
     drop(game);
