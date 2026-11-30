@@ -315,8 +315,14 @@ async fn handle_connection(
       let current_match =
         sd.matches.read().await.get(&client.current_match.unwrap()).cloned().unwrap();
       let current_match = current_match.read().await;
+      // A pending delivery of this player's own move must still reach the opponent.
+      // Deliveries meant for this player are dropped; reconnect resends the last move.
+      let delivering_own_move =
+        current_match.ledger.last().is_some_and(|last| last.0 == client.color);
       if let Some(wait_thread) = &current_match.wait_thread {
-        wait_thread.abort();
+        if !delivering_own_move {
+          wait_thread.abort();
+        }
       }
 
       if let Some(timeout_thread) = &current_match.timeout_thread {
