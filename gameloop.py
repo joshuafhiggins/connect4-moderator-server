@@ -12,9 +12,8 @@ MAX_RECONNECT_ATTEMPTS = (
   // RECONNECT_INTERVAL_SECONDS
 )
 
-async def gameloop(socket):
-  player = Agent()
-
+# The agent is shared across reconnects so it keeps its board mid-game.
+async def gameloop(socket, player):
   while True:  # Receive messages until the connection closes
     message = (await socket.recv()).split(":")  # Receive message from server
 
@@ -28,7 +27,8 @@ async def gameloop(socket):
         if message[1] == "START":
           if message[2] == "1":
             # calculate_move is some arbitrary function you have created to figure out the next move
-            col = player.calculate_move(None)
+            # Runs in a thread so the connection stays alive (pings) while the agent thinks
+            col = await asyncio.to_thread(player.calculate_move, None)
             await socket.send(f"PLAY:{col}")
         if (message[1] == "WINS") | (message[1] == "LOSS") | (message[1] == "DRAW") | (message[1] == "TERMINATED"):
           print(message[0] + ":" + message[1])
@@ -36,7 +36,7 @@ async def gameloop(socket):
 
       case "OPPONENT":
         # Opponent has gone; calculate next move
-        col = player.calculate_move(message[1])
+        col = await asyncio.to_thread(player.calculate_move, message[1])
         await socket.send(f"PLAY:{col}")  # Send your move to the sever
         
       case "TOURNAMENT":
@@ -50,6 +50,7 @@ async def join_server(username, server_url):
   reconnecting = False
   reconnect_deadline = None
   reconnect_attempt = 0
+  player = Agent()
 
   while True:
     try:
@@ -62,7 +63,7 @@ async def join_server(username, server_url):
 
         reconnect_deadline = None
         reconnect_attempt = 0
-        await gameloop(socket)
+        await gameloop(socket, player)
     except (ConnectionClosed, OSError) as error:
       print(f"Connection lost ({error}).")
     else:
