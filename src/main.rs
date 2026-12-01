@@ -339,9 +339,12 @@ async fn handle_connection(
     let mut client = client.write().await;
     client.ready = false;
 
-    if client.current_match.is_some() {
-      let current_match =
-        sd.matches.read().await.get(&client.current_match.unwrap()).cloned().unwrap();
+    // The match may already be gone if it was terminated or completed concurrently.
+    let current_match = match client.current_match {
+      Some(match_id) => sd.matches.read().await.get(&match_id).cloned(),
+      None => None,
+    };
+    if let Some(current_match) = current_match {
       // Release the client before locking the match: terminate_match locks match then client.
       let color = client.color;
       drop(client);
