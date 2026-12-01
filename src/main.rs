@@ -347,10 +347,8 @@ async fn handle_connection(
         wait_thread.abort();
       }
 
-      if let Some(timeout_thread) = &current_match.timeout_thread {
-        timeout_thread.abort();
-      }
-
+      // Keep the turn deadline running: if the player does not reconnect in time they
+      // forfeit instead of stranding the match. Reconnecting re-arms it.
       if current_match.demo_mode {
         sd.matches.write().await.remove(&current_match.id);
         sd.broadcast(&format!("GAME:{}:TERMINATED", current_match.id)).await;
