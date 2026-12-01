@@ -1,4 +1,4 @@
-use connect4_moderator_server::{server::Server, *};
+use connect4_moderator_server::{server::Server, types::Color, *};
 use futures_util::{SinkExt, StreamExt};
 use local_ip_address::local_ip;
 use std::env;
@@ -314,9 +314,33 @@ async fn handle_connection(
     if client.current_match.is_some() {
       let current_match =
         sd.matches.read().await.get(&client.current_match.unwrap()).cloned().unwrap();
-      let current_match = current_match.read().await;
-      if let Some(wait_thread) = &current_match.wait_thread {
-        wait_thread.abort();
+      // Release the client before locking the match: terminate_match locks match then client.
+      let color = client.color;
+      drop(client);
+      let mut current_match = current_match.write().await;
+      // A pending delivery of this player's own move must still reach the opponent.
+      // Deliveries meant for this player are dropped; reconnect resends the last move.
+      // Observers still need the dropped move, so broadcast it here instead. Taking the
+      // handle claims the delivery, so it is never broadcast twice.
+      let delivering_own_move = current_match.ledger.last().is_some_and(|last| last.0 == color);
+      if !delivering_own_move {
+        if let Some(wait_thread) = current_match.wait_thread.take() {
+          wait_thread.abort();
+          if let (false, Some(&(color, column, _))) =
+            (current_match.demo_mode, current_match.ledger.last())
+          {
+            let mover = if color == Color::Red {
+              &current_match.player1
+            } else {
+              &current_match.player2
+            };
+            sd.broadcast(&format!(
+              "GAME:{}:MOVE:{}:{}",
+              current_match.id, mover, column
+            ))
+            .await;
+          }
+        }
       }
 
       if let Some(timeout_thread) = &current_match.timeout_thread {
