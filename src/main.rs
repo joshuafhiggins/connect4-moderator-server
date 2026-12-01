@@ -4,9 +4,16 @@ use local_ip_address::local_ip;
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 use tracing::{error, info};
+
+/// How often the server pings each client to check the connection is still alive.
+const PING_INTERVAL: Duration = Duration::from_secs(10);
+/// Extra silence allowed beyond the move timeout, so agents that block their event
+/// loop while computing a move are not mistaken for dead connections.
+const IDLE_GRACE: Duration = Duration::from_secs(30);
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
@@ -60,8 +67,29 @@ async fn handle_connection(
     }
   });
 
-  // Handle incoming messages
-  while let Some(msg) = ws_receiver.next().await {
+  // Handle incoming messages. Connections that drop without a close frame (sleeping
+  // laptops, lost Wi-Fi) never end the stream on their own, so ping periodically and
+  // drop the client once it has been silent for too long.
+  let mut heartbeat = tokio::time::interval(PING_INTERVAL);
+  let mut last_seen = Instant::now();
+  loop {
+    let msg = tokio::select! {
+      msg = ws_receiver.next() => match msg {
+        Some(msg) => msg,
+        None => break,
+      },
+      _ = heartbeat.tick() => {
+        let idle_limit = Duration::from_millis(*sd.max_timeout.read().await) + IDLE_GRACE;
+        if last_seen.elapsed() > idle_limit {
+          info!("Client {} timed out", addr);
+          break;
+        }
+        let _ = tx.send(Message::Ping(Default::default()));
+        continue;
+      }
+    };
+    last_seen = Instant::now();
+
     match msg {
       Ok(Message::Text(text)) => {
         info!("Received text from {}: {}", addr, text);
@@ -343,10 +371,8 @@ async fn handle_connection(
         }
       }
 
-      if let Some(timeout_thread) = &current_match.timeout_thread {
-        timeout_thread.abort();
-      }
-
+      // Keep the turn deadline running: if the player does not reconnect in time they
+      // forfeit instead of stranding the match. Reconnecting re-arms it.
       if current_match.demo_mode {
         sd.matches.write().await.remove(&current_match.id);
         sd.broadcast(&format!("GAME:{}:TERMINATED", current_match.id)).await;
