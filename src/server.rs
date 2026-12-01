@@ -183,6 +183,12 @@ impl Server {
         let matches_guard = self.matches.read().await;
         let the_match = matches_guard.get(&current_match_id).unwrap().read().await;
 
+        // A player with no moves here may have missed the previous game's result while away,
+        // so clear their board; the messages below replay everything they need.
+        if !the_match.ledger.iter().any(|(color, _, _)| *color == client.color) {
+          let _ = send(&tx, "GAME:TERMINATED");
+        }
+
         let last = the_match.ledger.last();
         if last.is_some() && last.unwrap().0 != client.color {
           let _ = send(
