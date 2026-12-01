@@ -104,50 +104,57 @@ impl Server {
     let mut client = client_guard.write().await;
     client.addr = addr;
     client.connection = tx.clone();
+    let match_id = client.current_match;
+    let color = client.color;
+    // Release the client before locking the match: terminate_match locks match then client.
+    drop(client);
 
-    if let Some(current_match_id) = client.current_match {
-      let current_match = self.matches.read().await.get(&current_match_id).cloned().unwrap();
-      let mut current_match = current_match.write().await;
-      if let Some(task) = current_match.wait_thread.take() {
-        task.abort();
-      }
-      if let Some(task) = current_match.timeout_thread.take() {
-        task.abort();
-      }
-      self.broadcast(&format!("GAME:{}:TERMINATED", current_match_id)).await;
-      current_match.ledger.clear();
-      current_match.board = vec![vec![Color::None; 6]; 7];
-      let opponent_username = if current_match.player1 == requested_username {
-        current_match.player2.clone()
-      } else {
-        current_match.player1.clone()
-      };
+    // The match may already be gone if it was terminated or completed concurrently.
+    let current_match = match match_id {
+      Some(match_id) => self.matches.read().await.get(&match_id).cloned(),
+      None => None,
+    };
+    let Some(current_match) = current_match else {
+      return Ok(());
+    };
 
-      let clients_guard = self.clients.read().await;
-      let opponent = clients_guard.get(&opponent_username).unwrap().read().await;
-      let _ = send(&tx, "GAME:TERMINATED");
-      let _ = send(&opponent.connection, "GAME:TERMINATED");
-      self
-        .broadcast(&format!(
-          "GAME:START:{},{},{}",
-          current_match_id, current_match.player1, current_match.player2
-        ))
-        .await;
-      let _ = send(
-        &tx,
-        &format!("GAME:START:{}", bool::from(client.color) as u8),
-      );
+    // Restart the game from an empty board.
+    let mut game = current_match.write().await;
+    if let Some(task) = game.wait_thread.take() {
+      task.abort();
+    }
+    if let Some(task) = game.timeout_thread.take() {
+      task.abort();
+    }
+    game.ledger.clear();
+    game.board = vec![vec![Color::None; 6]; 7];
+    let match_id = game.id;
+    let (player1, player2) = (game.player1.clone(), game.player2.clone());
+    // Release the match before locking the opponent, for the same lock order.
+    drop(game);
+
+    let opponent_username = if player1 == requested_username {
+      &player2
+    } else {
+      &player1
+    };
+    let opponent = self.clients.read().await.get(opponent_username).cloned();
+    self.broadcast(&format!("GAME:{}:TERMINATED", match_id)).await;
+    let _ = send(&tx, "GAME:TERMINATED");
+    if let Some(opponent) = &opponent {
+      let _ = send(&opponent.read().await.connection, "GAME:TERMINATED");
+    }
+    self.broadcast(&format!("GAME:START:{},{},{}", match_id, player1, player2)).await;
+    let _ = send(&tx, &format!("GAME:START:{}", bool::from(color) as u8));
+    if let Some(opponent) = &opponent {
+      let opponent = opponent.read().await;
       let _ = send(
         &opponent.connection,
         &format!("GAME:START:{}", bool::from(opponent.color) as u8),
       );
     }
 
-    let match_id = client.current_match;
-    drop(client);
-    if let Some(match_id) = match_id {
-      self.arm_timeout(match_id, 0, 0).await;
-    }
+    self.arm_timeout(match_id, 0, 0).await;
     Ok(())
   }
 
