@@ -335,9 +335,11 @@ async fn handle_connection(
   // We may not be a client disconnecting, do this check.
   // Bind first: a guard in the `if let` scrutinee would hold usernames for the whole block.
   let username = sd.usernames.read().await.get(&addr).cloned();
-  if let Some(username) = username {
-    let tournament_guard = sd.tournament.read().await;
-    let client = sd.clients.read().await.get(&username).cloned().unwrap();
+  let client = match &username {
+    Some(username) => sd.clients.read().await.get(username).cloned(),
+    None => None,
+  };
+  if let (Some(username), Some(client)) = (username, client) {
     let mut client = client.write().await;
     client.ready = false;
 
@@ -376,17 +378,20 @@ async fn handle_connection(
       } else {
         sd.disconnected_clients.write().await.push(username.clone());
       }
-    } else if tournament_guard.is_some() {
-      let tourney = tournament_guard.clone().unwrap();
-      if tourney.read().await.contains_player(username.clone()) {
+    } else {
+      // Only snapshot the tournament here: holding it across the cleanup would block
+      // record_result, which holds the tournament while locking clients and games.
+      let tournament = sd.tournament.read().await.clone();
+      let in_tournament = match tournament {
+        Some(tourney) => tourney.read().await.contains_player(username.clone()),
+        None => false,
+      };
+      if in_tournament {
         sd.disconnected_clients.write().await.push(username.clone());
       } else {
         sd.clients.write().await.remove(&username);
         sd.broadcast(&format!("DISCONNECT:{}", username)).await;
       }
-    } else {
-      sd.clients.write().await.remove(&username);
-      sd.broadcast(&format!("DISCONNECT:{}", username)).await;
     }
   }
 
