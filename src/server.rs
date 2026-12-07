@@ -127,6 +127,7 @@ impl Server {
       task.abort();
     }
     game.ledger.clear();
+    game.announced = 0;
     game.board = vec![vec![Color::None; 6]; 7];
     let match_id = game.id;
     let (player1, player2) = (game.player1.clone(), game.player2.clone());
@@ -438,22 +439,13 @@ impl Server {
           opening_move
         };
 
-        let observers = self.observers.clone();
+        let server = self.clone();
         let client_tx = tx.clone();
-        let wait_match_id = match_id;
 
         new_match.write().await.wait_thread = Some(tokio::spawn(async move {
           tokio::time::sleep(tokio::time::Duration::from_millis(default_waiting_time)).await;
           let _ = send(&client_tx, &format!("OPPONENT:{}", demo_move));
-
-          let observers_guard = observers.read().await;
-          let msg = format!(
-            "GAME:{}:MOVE:{}:{}",
-            wait_match_id, SERVER_PLAYER_USERNAME, demo_move
-          );
-          for (_, tx) in observers_guard.iter() {
-            let _ = send(tx, &msg);
-          }
+          server.announce_match_moves(match_id, 1).await;
         }));
       }
 
@@ -531,8 +523,9 @@ impl Server {
     game.ledger.push((color, column, Instant::now()));
     let (winner, filled) = game.end_game_check();
     if winner != Color::None || filled {
+      let ledger_size = game.ledger.len();
+      self.announce_moves(&mut game, ledger_size).await;
       drop(game);
-      self.broadcast(&format!("GAME:{}:MOVE:{}:{}", match_id, username, column)).await;
       self
         .complete_match(
           match_id,
@@ -563,15 +556,10 @@ impl Server {
     game.wait_thread = Some(tokio::spawn(async move {
       tokio::time::sleep(tokio::time::Duration::from_millis(delay)).await;
       if let Some(col) = demo_move {
-        server.broadcast(&format!("GAME:{}:MOVE:{}:{}", match_id, username, column)).await;
+        server.announce_match_moves(match_id, ledger_size - 1).await;
         tokio::time::sleep(tokio::time::Duration::from_millis(wait)).await;
         let _ = send(&tx, &format!("OPPONENT:{}", col));
-        server
-          .broadcast(&format!(
-            "GAME:{}:MOVE:{}:{}",
-            match_id, SERVER_PLAYER_USERNAME, col
-          ))
-          .await;
+        server.announce_match_moves(match_id, ledger_size).await;
         if demo_winner != Color::None || demo_filled {
           // Detach this delivery task before completion aborts pending tasks.
           if let Some(game) = server.matches.read().await.get(&match_id).cloned() {
@@ -595,10 +583,12 @@ impl Server {
         let Some(game) = server.matches.read().await.get(&match_id).cloned() else {
           return;
         };
-        if game.write().await.wait_thread.take().is_none() {
+        let mut game = game.write().await;
+        if game.wait_thread.take().is_none() {
           return;
         }
-        server.broadcast(&format!("GAME:{}:MOVE:{}:{}", match_id, username, column)).await;
+        server.announce_moves(&mut game, ledger_size).await;
+        drop(game);
         if let Some(opponent) = server.clients.read().await.get(&opponent_name).cloned() {
           let _ = send(
             &opponent.read().await.connection,
@@ -780,29 +770,29 @@ impl Server {
     match_id: u32,
     _addr: SocketAddr,
   ) -> Result<(), anyhow::Error> {
-    let matches_guard = self.matches.read().await;
-    let the_match = matches_guard.get(&match_id).unwrap().read().await;
+    let game = self
+      .matches
+      .read()
+      .await
+      .get(&match_id)
+      .cloned()
+      .ok_or_else(|| anyhow!("ERROR:INVALID:WATCH"))?;
+    let game = game.read().await;
 
-    let player1 = the_match.player1.clone();
-    let player2 = the_match.player2.clone();
+    let mut message = format!(
+      "GAME:WATCH:ACK:{},{},{}|",
+      match_id, game.player1, game.player2
+    );
 
-    let ledger = the_match.ledger.clone();
-
-    drop(the_match);
-    drop(matches_guard);
-
-    let mut message = format!("GAME:WATCH:ACK:{},{},{}|", match_id, player1, player2);
-
-    for a_move in ledger {
-      if a_move.0 == Color::Red {
-        message += &format!("{},{}|", player1, a_move.1);
-      } else {
-        message += &format!("{},{}|", player2, a_move.1);
-      }
+    // Only moves observers have been sent: one still in its delivery delay is broadcast
+    // later, and listing it here too would draw it twice.
+    for &(color, column, _) in &game.ledger[..game.announced] {
+      message += &format!("{},{}|", game.player_for(color), column);
     }
 
     message.pop();
 
+    // Send under the game lock so no move broadcast can land between the snapshot and this.
     let _ = send(&tx, &message);
     Ok(())
   }
@@ -1254,6 +1244,31 @@ impl Server {
     drop(clients_guard);
 
     drop(the_match);
+  }
+
+  /// Broadcast the ledger moves observers have not been sent yet, up to `through`.
+  /// Callers hold the game lock, which orders these against `GAME:WATCH` snapshots.
+  pub async fn announce_moves(&self, game: &mut Match, through: usize) {
+    let through = through.min(game.ledger.len());
+    while game.announced < through {
+      let (color, column, _) = game.ledger[game.announced];
+      let msg = format!(
+        "GAME:{}:MOVE:{}:{}",
+        game.id,
+        game.player_for(color),
+        column
+      );
+      self.broadcast(&msg).await;
+      game.announced += 1;
+    }
+  }
+
+  /// `announce_moves` for delivery tasks that do not already hold the game lock.
+  async fn announce_match_moves(&self, match_id: u32, through: usize) {
+    let game = self.matches.read().await.get(&match_id).cloned();
+    if let Some(game) = game {
+      self.announce_moves(&mut *game.write().await, through).await;
+    }
   }
 
   pub async fn broadcast(&self, msg: &str) {
