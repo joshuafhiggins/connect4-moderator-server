@@ -499,12 +499,7 @@ impl Server {
     if !self.matches.read().await.contains_key(&match_id) {
       return Err(anyhow!("ERROR:INVALID:MOVE"));
     }
-    // Outside demo mode a pending wait_thread is the opponent's move still being delivered
-    // to this player, so moving now is moving out of turn. Accepting it would overwrite the
-    // handle and the opponent would never receive this move.
-    let undelivered = !game.demo_mode && game.wait_thread.is_some();
-    let wrong_turn =
-      undelivered || game.ledger.last().map_or(color != Color::Red, |last| last.0 == color);
+    let wrong_turn = game.ledger.last().map_or(color != Color::Red, |last| last.0 == color);
     let invalid = wrong_turn || column >= game.board.len() || game.board[column][5] != Color::None;
     if invalid {
       let _ = send(&tx, "ERROR:INVALID:MOVE");
