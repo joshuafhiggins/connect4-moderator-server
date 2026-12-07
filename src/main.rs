@@ -332,8 +332,10 @@ async fn handle_connection(
   send_task.abort();
 
   // Remove and terminate any matches
-  // We may not be a client disconnecting, do this check
-  if let Some(username) = sd.usernames.read().await.get(&addr).cloned() {
+  // We may not be a client disconnecting, do this check.
+  // Bind first: a guard in the `if let` scrutinee would hold usernames for the whole block.
+  let username = sd.usernames.read().await.get(&addr).cloned();
+  if let Some(username) = username {
     let tournament_guard = sd.tournament.read().await;
     let client = sd.clients.read().await.get(&username).cloned().unwrap();
     let mut client = client.write().await;
@@ -344,10 +346,11 @@ async fn handle_connection(
       Some(match_id) => sd.matches.read().await.get(&match_id).cloned(),
       None => None,
     };
+    // Release the client before locking the match (terminate_match locks match then client)
+    // or the clients map (handle_ready holds the map while locking clients).
+    let color = client.color;
+    drop(client);
     if let Some(current_match) = current_match {
-      // Release the client before locking the match: terminate_match locks match then client.
-      let color = client.color;
-      drop(client);
       let mut current_match = current_match.write().await;
       // A pending delivery of this player's own move must still reach the opponent.
       // Deliveries meant for this player are dropped; reconnect resends the last move.
