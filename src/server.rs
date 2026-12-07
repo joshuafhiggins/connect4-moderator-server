@@ -105,7 +105,6 @@ impl Server {
     client.addr = addr;
     client.connection = tx.clone();
     let match_id = client.current_match;
-    let color = client.color;
     // Release the client before locking the match: terminate_match locks match then client.
     drop(client);
 
@@ -134,10 +133,12 @@ impl Server {
     // Release the match before locking the opponent, for the same lock order.
     drop(game);
 
-    let opponent_username = if player1 == requested_username {
-      &player2
+    // Player 1 always moves first. Read the opponent's seat from the match, not their client:
+    // the match may finish concurrently and reset the client's color.
+    let (opponent_username, first) = if player1 == requested_username {
+      (&player2, 1)
     } else {
-      &player1
+      (&player1, 0)
     };
     let opponent = self.clients.read().await.get(opponent_username).cloned();
     self.broadcast(&format!("GAME:{}:TERMINATED", match_id)).await;
@@ -146,12 +147,11 @@ impl Server {
       let _ = send(&opponent.read().await.connection, "GAME:TERMINATED");
     }
     self.broadcast(&format!("GAME:START:{},{},{}", match_id, player1, player2)).await;
-    let _ = send(&tx, &format!("GAME:START:{}", bool::from(color) as u8));
+    let _ = send(&tx, &format!("GAME:START:{}", first));
     if let Some(opponent) = &opponent {
-      let opponent = opponent.read().await;
       let _ = send(
-        &opponent.connection,
-        &format!("GAME:START:{}", bool::from(opponent.color) as u8),
+        &opponent.read().await.connection,
+        &format!("GAME:START:{}", 1 - first),
       );
     }
 
@@ -186,46 +186,51 @@ impl Server {
       let mut client = client_guard.write().await;
       client.addr = addr;
       client.connection = tx.clone();
+      let match_id = client.current_match;
+      let color = client.color;
+      // Release the client before locking the match: terminate_match locks match then client.
+      drop(client);
 
-      if let Some(current_match_id) = client.current_match {
-        let matches_guard = self.matches.read().await;
-        let the_match = matches_guard.get(&current_match_id).unwrap().read().await;
+      // The match may already be gone if it was terminated or completed concurrently.
+      let game = match match_id {
+        Some(match_id) => self.matches.read().await.get(&match_id).cloned(),
+        None => None,
+      };
+      if let Some(game) = game {
+        // Replay under the game lock so a concurrent result is sent after, not before.
+        let the_match = game.read().await;
 
         // A player with no moves here may have missed the previous game's result while away,
         // so clear their board; the messages below replay everything they need.
-        if !the_match.ledger.iter().any(|(color, _, _)| *color == client.color) {
+        if !the_match.ledger.iter().any(|(c, _, _)| *c == color) {
           let _ = send(&tx, "GAME:TERMINATED");
         }
 
-        let last = the_match.ledger.last();
-        if last.is_some() && last.unwrap().0 != client.color {
-          let _ = send(
-            &tx,
-            &format!("OPPONENT:{}", the_match.ledger.last().unwrap().1),
-          );
-        } else if last.is_none() && client.color == Color::Red {
-          let _ = send(&tx, "GAME:START:1");
+        match the_match.ledger.last() {
+          Some(&(last_color, column, _)) if last_color != color => {
+            let _ = send(&tx, &format!("OPPONENT:{}", column));
+          }
+          None if color == Color::Red => {
+            let _ = send(&tx, "GAME:START:1");
+          }
+          _ => {}
         }
+        let (match_id, ledger_size) = (the_match.id, the_match.ledger.len());
+        drop(the_match);
+        self.arm_timeout(match_id, ledger_size, 0).await;
       } else {
-        // Clear they're state just in case, even if it's not terminated
+        // Clear their state just in case, even if it's not terminated
         let _ = send(&tx, "GAME:TERMINATED");
       }
 
-      let match_id = client.current_match;
-      drop(client);
-      if let Some(match_id) = match_id {
-        let game = self.matches.read().await.get(&match_id).cloned();
-        if let Some(game) = game {
-          let ledger_size = game.read().await.ledger.len();
-          self.arm_timeout(match_id, ledger_size, 0).await;
-        }
-      }
+      // Tournament players are paired by the tournament; everyone else re-readies.
       let tournament = self.tournament.read().await.as_ref().cloned();
-      if let Some(tourney) = tournament {
-        let tourney = tourney.read().await;
-        if !tourney.contains_player(requested_username) {
-          let _ = send(&tx, "RECONNECT:ACK");
-        }
+      let in_tournament = match tournament {
+        Some(tourney) => tourney.read().await.contains_player(requested_username),
+        None => false,
+      };
+      if !in_tournament {
+        let _ = send(&tx, "RECONNECT:ACK");
       }
     } else {
       return self.handle_connect_cmd(addr, tx, requested_username).await;
@@ -239,26 +244,27 @@ impl Server {
     addr: SocketAddr,
     tx: UnboundedSender<Message>,
   ) -> Result<(), anyhow::Error> {
-    let clients_guard = self.clients.read().await;
-    let usernames_guard = self.usernames.read().await;
-    let username = usernames_guard.get(&addr).cloned();
-
-    if username.is_none() {
-      return Err(anyhow::anyhow!("ERROR:INVALID:DISCONNECT"));
-    }
-
-    let username = username.unwrap();
-    let client = clients_guard.get(&username).cloned().unwrap();
-    let client = client.read().await;
-
-    drop(clients_guard);
-    drop(usernames_guard);
+    let username = self
+      .usernames
+      .read()
+      .await
+      .get(&addr)
+      .cloned()
+      .ok_or_else(|| anyhow!("ERROR:INVALID:DISCONNECT"))?;
+    let client = self
+      .clients
+      .read()
+      .await
+      .get(&username)
+      .cloned()
+      .ok_or_else(|| anyhow!("ERROR:INVALID:DISCONNECT"))?;
+    // Snapshot and release the client: holding it while waiting on the tournament deadlocks
+    // against record_result, which holds the tournament while pairing clients.
+    let match_id = client.read().await.current_match;
 
     let tournament = self.tournament.read().await.clone();
     if let Some(tourney) = tournament {
       if tourney.read().await.contains_player(username.clone()) {
-        let match_id = client.current_match;
-        drop(client);
         self.disconnected_clients.write().await.push(username.clone());
         self.usernames.write().await.remove(&addr);
         let _ = send(&tx, "DISCONNECT:ACK");
@@ -279,15 +285,8 @@ impl Server {
       }
     }
 
-    if client.current_match.is_some() {
-      let match_id = client.current_match.unwrap();
-      drop(client);
-
+    if let Some(match_id) = match_id {
       self.terminate_match(match_id).await;
-    } else {
-      // Release the client before the clients map: handle_ready holds the map while
-      // locking clients, so waiting on the map with a client held can deadlock.
-      drop(client);
     }
 
     self.clients.write().await.remove(&username);
@@ -500,7 +499,12 @@ impl Server {
     if !self.matches.read().await.contains_key(&match_id) {
       return Err(anyhow!("ERROR:INVALID:MOVE"));
     }
-    let wrong_turn = game.ledger.last().map_or(color != Color::Red, |last| last.0 == color);
+    // Outside demo mode a pending wait_thread is the opponent's move still being delivered
+    // to this player, so moving now is moving out of turn. Accepting it would overwrite the
+    // handle and the opponent would never receive this move.
+    let undelivered = !game.demo_mode && game.wait_thread.is_some();
+    let wrong_turn =
+      undelivered || game.ledger.last().map_or(color != Color::Red, |last| last.0 == color);
     let invalid = wrong_turn || column >= game.board.len() || game.board[column][5] != Color::None;
     if invalid {
       let _ = send(&tx, "ERROR:INVALID:MOVE");
@@ -701,10 +705,11 @@ impl Server {
       return;
     };
     let mut tourney = tourney.write().await;
-    if !tourney.contains_player(player1.clone()) || !tourney.contains_player(player2.clone()) {
-      return;
+    if tourney.contains_player(player1.clone()) && tourney.contains_player(player2.clone()) {
+      tourney.inform_winner(winner, match_id, player1, player2, self).await;
     }
-    tourney.inform_winner(winner, match_id, player1, player2, self).await;
+    // The round waits for every game, including ones outside the tournament. So whichever
+    // game finishes last advances it, even if that game is not a tournament game.
     if !self.matches.read().await.is_empty() {
       return;
     }
@@ -753,10 +758,11 @@ impl Server {
   }
 
   pub async fn handle_game_list(&self, tx: UnboundedSender<Message>) -> Result<(), anyhow::Error> {
-    let matches_guard = self.matches.read().await;
+    // Release the map before locking games: complete_match holds a game while removing it.
+    let games: Vec<_> = self.matches.read().await.values().cloned().collect();
     let mut to_send = "GAME:LIST:".to_string();
-    for match_guard in matches_guard.values() {
-      let a_match = match_guard.read().await;
+    for game in games {
+      let a_match = game.read().await;
       to_send += a_match.id.to_string().as_str();
       to_send += ",";
       to_send += a_match.player1.as_str();
@@ -895,8 +901,10 @@ impl Server {
       return Err(anyhow!("ERROR:INVALID:AWARD"));
     }
     let players = [game.player1.clone(), game.player2.clone()];
-    let standalone = self.tournament.read().await.is_none();
+    // Release the game before the tournament: cancelling a tournament holds it while
+    // terminating games.
     drop(game);
+    let standalone = self.tournament.read().await.is_none();
     self.complete_match(match_id, winner_username, None).await;
     if standalone {
       for name in players {
@@ -917,13 +925,16 @@ impl Server {
       return Err(anyhow::anyhow!("ERROR:INVALID:AUTH"));
     }
 
-    if self.tournament.read().await.is_some() {
+    // Hold the slot while starting: a first-round game finishing before the tournament is
+    // stored would have its result dropped and the round would never advance.
+    let mut tournament_guard = self.tournament.write().await;
+    if tournament_guard.is_some() {
       return Err(anyhow::anyhow!("ERROR:INVALID:TOURNAMENT"));
     }
 
-    let mut clients_guard = self.clients.write().await;
+    let clients_guard = self.clients.read().await;
     let mut ready_players = Vec::new();
-    for (username, client_guard) in clients_guard.iter_mut() {
+    for (username, client_guard) in clients_guard.iter() {
       if client_guard.read().await.ready {
         ready_players.push(username.clone());
       }
@@ -952,9 +963,8 @@ impl Server {
 
     let tourney = tourney.unwrap();
     tourney.write().await.start(&self).await;
-
-    let mut tournament_guard = self.tournament.write().await;
     *tournament_guard = Some(tourney);
+    drop(tournament_guard);
 
     // Clear any pending reservations when a tournament starts
     self.reservations.write().await.clear();
@@ -968,14 +978,13 @@ impl Server {
       return Err(anyhow::anyhow!("ERROR:INVALID:AUTH"));
     }
 
-    if self.tournament.read().await.is_none() {
-      return Err(anyhow::anyhow!("ERROR:INVALID:TOURNAMENT"));
-    }
-
+    // Check and clear under one lock: the tournament may finish between a check and a take.
     let mut tournament_guard = self.tournament.write().await;
-    let tourney = tournament_guard.as_mut().unwrap();
+    let Some(tourney) = tournament_guard.take() else {
+      return Err(anyhow::anyhow!("ERROR:INVALID:TOURNAMENT"));
+    };
     tourney.write().await.cancel(&self).await;
-    *tournament_guard = None;
+    drop(tournament_guard);
 
     self.broadcast("TOURNAMENT:CANCEL").await;
     Ok(())
