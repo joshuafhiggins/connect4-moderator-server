@@ -1,4 +1,4 @@
-use connect4_moderator_server::{server::Server, types::Color, *};
+use connect4_moderator_server::{server::Server, *};
 use futures_util::{SinkExt, StreamExt};
 use local_ip_address::local_ip;
 use std::env;
@@ -351,25 +351,14 @@ async fn handle_connection(
       let mut current_match = current_match.write().await;
       // A pending delivery of this player's own move must still reach the opponent.
       // Deliveries meant for this player are dropped; reconnect resends the last move.
-      // Observers still need the dropped move, so broadcast it here instead. Taking the
-      // handle claims the delivery, so it is never broadcast twice.
+      // Observers still need the dropped move, so announce it here instead.
       let delivering_own_move = current_match.ledger.last().is_some_and(|last| last.0 == color);
       if !delivering_own_move {
         if let Some(wait_thread) = current_match.wait_thread.take() {
           wait_thread.abort();
-          if let (false, Some(&(color, column, _))) =
-            (current_match.demo_mode, current_match.ledger.last())
-          {
-            let mover = if color == Color::Red {
-              &current_match.player1
-            } else {
-              &current_match.player2
-            };
-            sd.broadcast(&format!(
-              "GAME:{}:MOVE:{}:{}",
-              current_match.id, mover, column
-            ))
-            .await;
+          if !current_match.demo_mode {
+            let ledger_size = current_match.ledger.len();
+            sd.announce_moves(&mut current_match, ledger_size).await;
           }
         }
       }

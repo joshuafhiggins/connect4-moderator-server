@@ -62,6 +62,9 @@ pub struct Match {
   pub demo_mode: bool,
   pub board: Vec<Vec<Color>>,
   pub ledger: Vec<(Color, usize, Instant)>,
+  /// How many ledger moves observers have been sent. Moves past this are still in
+  /// their delivery delay; `Server::announce_moves` is the only thing that advances it.
+  pub announced: usize,
   pub wait_thread: Option<tokio::task::JoinHandle<()>>,
   pub timeout_thread: Option<tokio::task::JoinHandle<()>>,
   pub player1: String,
@@ -81,6 +84,7 @@ impl Match {
       demo_mode,
       board: vec![vec![Color::None; 6]; 7],
       ledger: Vec::new(),
+      announced: 0,
       wait_thread: None,
       timeout_thread: None,
       player1: first_player,
@@ -94,10 +98,20 @@ impl Match {
       demo_mode,
       board: vec![vec![Color::None; 6]; 7],
       ledger: Vec::new(),
+      announced: 0,
       wait_thread: None,
       timeout_thread: None,
       player1,
       player2,
+    }
+  }
+
+  /// Username playing `color`. Player 1 always moves first, as red.
+  pub fn player_for(&self, color: Color) -> &str {
+    if color == Color::Red {
+      &self.player1
+    } else {
+      &self.player2
     }
   }
 
