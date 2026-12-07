@@ -284,6 +284,10 @@ impl Server {
       drop(client);
 
       self.terminate_match(match_id).await;
+    } else {
+      // Release the client before the clients map: handle_ready holds the map while
+      // locking clients, so waiting on the map with a client held can deadlock.
+      drop(client);
     }
 
     self.clients.write().await.remove(&username);
