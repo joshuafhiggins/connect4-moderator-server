@@ -3,7 +3,7 @@ use std::{collections::HashMap, net::SocketAddr, sync::Arc};
 use rand::RngExt;
 use tokio::sync::{
   mpsc::{error::SendError, UnboundedSender},
-  RwLock,
+  RwLock, RwLockWriteGuard,
 };
 use tokio_tungstenite::tungstenite::Message;
 
@@ -49,6 +49,23 @@ pub fn random_move(board: &[Vec<Color>]) -> usize {
   }
 
   random
+}
+
+/// Write-lock two different clients, returning the guards in argument order. Locks are
+/// always taken in address order, so two tasks pairing the same clients from opposite
+/// sides cannot each hold one lock while waiting on the other. Passing the same client
+/// twice deadlocks.
+pub async fn lock_pair<'a>(
+  a: &'a RwLock<Client>,
+  b: &'a RwLock<Client>,
+) -> (RwLockWriteGuard<'a, Client>, RwLockWriteGuard<'a, Client>) {
+  if std::ptr::from_ref(a) < std::ptr::from_ref(b) {
+    let a = a.write().await;
+    (a, b.write().await)
+  } else {
+    let b = b.write().await;
+    (a.write().await, b)
+  }
 }
 
 pub fn send(tx: &UnboundedSender<Message>, text: &str) -> Result<(), SendError<Message>> {

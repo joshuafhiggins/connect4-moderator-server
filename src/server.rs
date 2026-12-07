@@ -342,8 +342,12 @@ impl Server {
 
     if let Some(opponent_username) = self.find_reservation_opponent(&username).await {
       let clients_guard = self.clients.read().await;
-      let mut client = clients_guard.get(&username).unwrap().write().await;
-      let mut opponent = clients_guard.get(&opponent_username).unwrap().write().await;
+      // The opponent may be readying at the same moment and locking the other way round.
+      let (mut client, mut opponent) = lock_pair(
+        clients_guard.get(&username).unwrap(),
+        clients_guard.get(&opponent_username).unwrap(),
+      )
+      .await;
 
       if opponent.ready {
         let match_id: u32 = gen_match_id(&self.matches).await;
@@ -1097,8 +1101,8 @@ impl Server {
     if player1.is_some() && player2.is_some() {
       let player1 = player1.unwrap();
       let player2 = player2.unwrap();
-      let mut player1 = player1.write().await;
-      let mut player2 = player2.write().await;
+      // Either player may be readying at the same moment and locking the other way round.
+      let (mut player1, mut player2) = lock_pair(&player1, &player2).await;
 
       if player1.ready && player2.ready {
         let match_id: u32 = gen_match_id(&self.matches).await;
