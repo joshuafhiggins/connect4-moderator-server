@@ -346,62 +346,63 @@ impl Server {
 
     if let Some(opponent_username) = self.find_reservation_opponent(&username).await {
       let clients_guard = self.clients.read().await;
-      // The opponent may be readying at the same moment and locking the other way round.
-      let (mut client, mut opponent) = lock_pair(
-        clients_guard.get(&username).unwrap(),
-        clients_guard.get(&opponent_username).unwrap(),
-      )
-      .await;
+      // The opponent may have disconnected since the reservation lookup. Treat them like
+      // an opponent who is not ready yet.
+      if let Some(opponent_client) = clients_guard.get(&opponent_username) {
+        // The opponent may be readying at the same moment and locking the other way round.
+        let (mut client, mut opponent) =
+          lock_pair(clients_guard.get(&username).unwrap(), opponent_client).await;
 
-      if opponent.ready {
-        let match_id: u32 = gen_match_id(&self.matches).await;
-        let new_match = Arc::new(RwLock::new(Match::new(
-          match_id,
-          username.clone(),
-          opponent_username,
-          false,
-        )));
-        self.matches.write().await.insert(match_id, new_match.clone());
-        let match_guard = new_match.read().await;
-        self
-          .broadcast(&format!(
-            "GAME:START:{},{},{}",
-            match_id, match_guard.player1, match_guard.player2
-          ))
-          .await;
-        drop(match_guard);
+        if opponent.ready {
+          let match_id: u32 = gen_match_id(&self.matches).await;
+          let new_match = Arc::new(RwLock::new(Match::new(
+            match_id,
+            username.clone(),
+            opponent_username,
+            false,
+          )));
+          self.matches.write().await.insert(match_id, new_match.clone());
+          let match_guard = new_match.read().await;
+          self
+            .broadcast(&format!(
+              "GAME:START:{},{},{}",
+              match_id, match_guard.player1, match_guard.player2
+            ))
+            .await;
+          drop(match_guard);
 
-        client.ready = false;
-        client.current_match = Some(match_id);
-        client.color = if new_match.read().await.player1 == username {
-          let _ = send(&tx, "GAME:START:1");
-          let _ = send(&opponent.connection, "GAME:START:0");
-          Color::Red
-        } else {
-          let _ = send(&tx, "GAME:START:0");
-          let _ = send(&opponent.connection, "GAME:START:1");
-          Color::Yellow
-        };
+          client.ready = false;
+          client.current_match = Some(match_id);
+          client.color = if new_match.read().await.player1 == username {
+            let _ = send(&tx, "GAME:START:1");
+            let _ = send(&opponent.connection, "GAME:START:0");
+            Color::Red
+          } else {
+            let _ = send(&tx, "GAME:START:0");
+            let _ = send(&opponent.connection, "GAME:START:1");
+            Color::Yellow
+          };
 
-        opponent.ready = false;
-        opponent.current_match = Some(match_id);
-        opponent.color = !client.color;
-        let opponent_username = opponent.username.clone();
+          opponent.ready = false;
+          opponent.current_match = Some(match_id);
+          opponent.color = !client.color;
+          let opponent_username = opponent.username.clone();
 
-        self
-          .reservations
-          .write()
-          .await
-          .retain(|(p1, p2)| !(p1 == &client.username && p2 == &opponent.username));
+          self
+            .reservations
+            .write()
+            .await
+            .retain(|(p1, p2)| !(p1 == &client.username && p2 == &opponent.username));
 
-        drop(opponent);
-        drop(client);
-        drop(clients_guard);
-        self.broadcast(&format!("READY:{}:{}", username, false)).await;
-        self.broadcast(&format!("READY:{}:{}", opponent_username, false)).await;
-        self.arm_timeout(match_id, 0, 0).await;
+          drop(opponent);
+          drop(client);
+          drop(clients_guard);
+          self.broadcast(&format!("READY:{}:{}", username, false)).await;
+          self.broadcast(&format!("READY:{}:{}", opponent_username, false)).await;
+          self.arm_timeout(match_id, 0, 0).await;
 
-        return Ok(());
+          return Ok(());
+        }
       }
     }
 
