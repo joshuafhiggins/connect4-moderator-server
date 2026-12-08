@@ -13,6 +13,8 @@ In order to run your AI, you'll need:
 
 To run the example, run `python gameloop.py` (Windows) or `python3 gameloop.py` (Linux/macOS).
 
+Your AI readies up when it connects and after each tournament. After a reservation match outside a tournament, press `Shift + R` in the terminal to ready up again.
+
 # To Watch Games
 The visual client for observing games/tournaments as well as managing games can be found at [`connect4-moderator-observer`](https://github.com/joshuafhiggins/connect4-moderator-observer).
 
